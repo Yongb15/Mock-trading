@@ -267,6 +267,7 @@ class MainWindow(QMainWindow):
         self._history_points: list[AssetPoint] = []
         self._benchmarks: list[BenchmarkSeries] = []
         self._benchmarks_loading = False  # 지수 ETF 수익률을 받는 중(금액 그래프는 먼저 그린다)
+        self._benchmarks_reload = False   # 받는 중에 기간 시작·계좌가 바뀜 → 끝나면 최신 기간으로 한 번 더
         self._chart_loading = False  # 기간 버튼으로 차트를 받는 중
         self._chart_reload = False   # 받는 중에 기간이 또 바뀜 → 끝나면 한 번 더
         self._rank_by = RankBy.GAINERS
@@ -1158,26 +1159,37 @@ class MainWindow(QMainWindow):
         self._draw_history()  # 이미 받은 값으로 다시 그린다(조회 없음)
 
     def _load_benchmarks(self, start: date, generation: int) -> None:
-        """지수 ETF 수익률을 따로 받는다. 받는 중에 또 부르면 건너뛴다(다음 갱신에서 다시)."""
+        """지수 ETF 수익률을 따로 받는다. 받는 중에 또 부르면 끝난 뒤 최신 기간으로 한 번 더 받는다."""
         if self._benchmarks_loading:
+            self._benchmarks_reload = True
             return
-        self._benchmarks_loading = True
+        self._benchmarks_loading, self._benchmarks_reload = True, False
         if self._history_mode == "compare":
             self._draw_history()  # "받는 중" 안내
+
+        def again() -> bool:
+            """받는 중에 들어온 요청이 있었으면 지금 화면의 기간으로 한 번 더(Mock_QA HF1: 안내가 남지 않게)."""
+            points = self._history_points
+            if not self._benchmarks_reload or not points:
+                self._benchmarks_reload = False
+                return False
+            self._load_benchmarks(points[0].day, self._view_generation)
+            return True
 
         def done(benchmarks: list[BenchmarkSeries]) -> None:
             self._benchmarks_loading = False
             points = self._history_points
             # 그사이 계좌를 초기화했거나 기간 시작이 바뀌었으면 이 결과는 버린다
             if generation != self._view_generation or not points or points[0].day != start:
-                return
-            self._benchmarks = benchmarks
-            if self._history_mode == "compare":
+                self._benchmarks_reload = True  # 버리기만 하면 "받는 중"이 남는다 → 지금 기간으로 다시
+            else:
+                self._benchmarks = benchmarks
+            if not again() and self._history_mode == "compare":
                 self._draw_history()
 
         def failed(_message: str) -> None:
             self._benchmarks_loading = False
-            if self._history_mode == "compare":
+            if not again() and self._history_mode == "compare":
                 self._draw_history()
 
         self.reader.run(

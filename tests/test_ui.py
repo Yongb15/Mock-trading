@@ -1019,4 +1019,31 @@ def test_late_benchmarks_for_an_old_period_are_dropped(window, app):
     window._view_generation += 1  # 그사이 계좌 초기화
     _, done, _ = held.pop()
     done([BenchmarkSeries("069500.KS", "코스피200", [(p.day, Decimal(1)) for p in points])])
-    assert window._benchmarks == [] and not window._benchmarks_loading
+    assert window._benchmarks == []  # 옛 세대 결과는 버린다
+    # Mock_QA HF1: 버리기만 하면 "받는 중" 안내가 남으므로 지금 화면 기간으로 한 번 더 받는다
+    assert window._benchmarks_loading and len(held) == 1
+    _, done, _ = held.pop()
+    done([BenchmarkSeries("SPY", "S&P500", [(p.day, Decimal(2)) for p in points])])
+    assert [b.name for b in window._benchmarks] == ["S&P500"] and not window._benchmarks_loading
+
+
+def test_benchmark_request_during_loading_runs_once_more(window, app):
+    """받는 중에 들어온 요청은 건너뛰지 않고, 끝난 뒤 지금 기간으로 한 번만 더 받는다."""
+    from decimal import Decimal
+
+    from mock_trading.history import BenchmarkSeries
+
+    held = []
+    window.reader.run = lambda fn, done=None, failed=None: held.append((fn, done, failed))
+    points = _history_points()
+    window._show_asset_history(points, [])
+    window._load_benchmarks(points[0].day, window._view_generation)
+    window._load_benchmarks(points[0].day, window._view_generation)
+    window._load_benchmarks(points[0].day, window._view_generation)
+    assert len(held) == 1
+    _, done, _ = held.pop()
+    done([BenchmarkSeries("069500.KS", "코스피200", [(p.day, Decimal(1)) for p in points])])
+    assert len(held) == 1  # 두 번 들어왔어도 한 번만 더
+    _, done, failed = held.pop()
+    failed("down")
+    assert held == [] and not window._benchmarks_loading

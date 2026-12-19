@@ -335,3 +335,37 @@ def test_flat_history_uses_decimal_axis_labels():
     y_axis = [a for a in window.history_chart.axes() if a.orientation().name == "Vertical"][0]
     assert y_axis.labelFormat() == "%.1f"
     window.close()
+
+
+
+def test_daily_close_cache_returns_copies_and_does_not_double_fetch():
+    """Mock_Sequrity Info: 다른 스레드의 갱신이 이미 돌려준 결과를 바꾸지 않고(복사본),
+    두 스레드가 같은 키를 동시에 받을 차례로 판정하지 않는다(판정과 기록을 잠금 안에서)."""
+    import threading
+    from datetime import date, datetime, timedelta
+    from decimal import Decimal
+
+    from mock_trading.history import DailyCloseCache
+
+    calls, gate = [], threading.Event()
+
+    class Slow:
+        def get_daily_closes(self, symbols, start, *, include_usd_krw):
+            calls.append(tuple(symbols))
+            gate.wait(2)
+            return {s: {start: Decimal(100)} for s in symbols}, {}
+
+    cache, now, start = DailyCloseCache(), datetime(2026, 12, 19, 10), date(2026, 12, 1)
+    results = []
+    threads = [threading.Thread(target=lambda: results.append(
+        cache.get(Slow(), ["A"], start, include_fx=False, today=start + timedelta(days=18), now=now)))
+        for _ in range(2)]
+    for t in threads:
+        t.start()
+    gate.set()
+    for t in threads:
+        t.join(3)
+    assert calls == [("A",)]  # 한 번만 받는다
+    first = next(r for r in results if r[0]["A"])
+    cache.closes["A"][start + timedelta(days=1)] = Decimal(1)  # 뒤이은 갱신
+    assert list(first[0]["A"]) == [start]  # 이미 돌려준 결과는 그대로
