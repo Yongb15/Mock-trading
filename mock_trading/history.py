@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from decimal import Decimal
@@ -135,21 +136,27 @@ class DailyCloseCache:
 
     한 키는 성공하든 실패하든 REFRESH_INTERVAL에 한 번만 시도한다. 요청 제한(429)에 걸렸을 때
     계속 두드려 제한을 늘리거나 주문용 시세까지 막지 않기 위해서다.
+
+    자산 추이와 시장 지수가 읽기 전용 풀의 서로 다른 스레드에서 같은 캐시를 쓴다. 그래서 "받을 차례인지
+    판정 + 시도 기록"과 "받은 값 반영 + 돌려줄 값 만들기"는 잠금 안에서 하고(네트워크는 잠금 밖),
+    돌려주는 값은 복사본이라 다른 스레드의 갱신이 이미 받은 결과를 바꾸지 않는다(Mock_Sequrity Info).
     """
     closes: dict[str, dict[date, Decimal]] = field(default_factory=dict)
     covered_from: dict[str, date] = field(default_factory=dict)  # 실제로 값을 받은 구간의 시작
     attempted_at: dict[str, datetime] = field(default_factory=dict)
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
 
     def get(self, provider, symbols: list[str], start: date, *, include_fx: bool, today: date, now: datetime):
         keys = list(symbols) + ([_FX_KEY] if include_fx else [])
-        due = [k for k in keys if k not in self.attempted_at or now - self.attempted_at[k] >= REFRESH_INTERVAL]
-        full = [k for k in due if k not in self.covered_from or self.covered_from[k] > start]
-        recent = [k for k in due if k not in full]
+        with self._lock:
+            due = [k for k in keys if k not in self.attempted_at or now - self.attempted_at[k] >= REFRESH_INTERVAL]
+            full = [k for k in due if k not in self.covered_from or self.covered_from[k] > start]
+            recent = [k for k in due if k not in full]
+            for key in due:
+                self.attempted_at[key] = now  # 판정과 기록을 함께 → 두 스레드가 같은 키를 겹쳐 받지 않는다
         for group, group_start in ((full, start), (recent, today - timedelta(days=RECENT_DAYS))):
             if not group:
                 continue
-            for key in group:
-                self.attempted_at[key] = now
             group_symbols = [k for k in group if k != _FX_KEY]
             try:
                 closes, usd_krw = provider.get_daily_closes(
@@ -160,16 +167,18 @@ class DailyCloseCache:
             received = dict(closes)
             if _FX_KEY in group:
                 received[_FX_KEY] = usd_krw
-            for key in group:
-                data = received.get(key)
-                if not data:
-                    continue  # 응답에서 빠진 종목은 "받음"으로 기록하지 않는다 → 다음에 전체 구간을 다시 시도
-                self.closes.setdefault(key, {}).update(data)
-                self.covered_from[key] = min(self.covered_from.get(key, group_start), group_start)
-        return (
-            {s: self.closes.get(s, {}) for s in symbols},
-            self.closes.get(_FX_KEY, {}) if include_fx else {},
-        )
+            with self._lock:
+                for key in group:
+                    data = received.get(key)
+                    if not data:
+                        continue  # 응답에서 빠진 종목은 "받음"으로 기록하지 않는다 → 다음에 전체 구간을 다시 시도
+                    self.closes.setdefault(key, {}).update(data)
+                    self.covered_from[key] = min(self.covered_from.get(key, group_start), group_start)
+        with self._lock:
+            return (
+                {s: dict(self.closes.get(s, {})) for s in symbols},
+                dict(self.closes.get(_FX_KEY, {})) if include_fx else {},
+            )
 
 
 def load_asset_history(
