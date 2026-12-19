@@ -266,6 +266,7 @@ class MainWindow(QMainWindow):
         self._history_mode = "amount"  # 자산 추이: 금액 / 시장과 비교(수익률)
         self._history_points: list[AssetPoint] = []
         self._benchmarks: list[BenchmarkSeries] = []
+        self._benchmarks_loading = False  # 지수 ETF 수익률을 받는 중(금액 그래프는 먼저 그린다)
         self._chart_loading = False  # 기간 버튼으로 차트를 받는 중
         self._chart_reload = False   # 받는 중에 기간이 또 바뀜 → 끝나면 한 번 더
         self._rank_by = RankBy.GAINERS
@@ -1129,21 +1130,18 @@ class MainWindow(QMainWindow):
 
         generation = self._view_generation
 
-        def job() -> tuple[list[AssetPoint], list[BenchmarkSeries]]:
-            today = date.today()
-            points = load_asset_history(self.broker.repo, self.broker.provider, today, self._history_cache)
-            benchmarks = (
-                load_benchmarks(self.broker.provider, points[0].day, today, self._history_cache) if points else []
-            )
-            return points, benchmarks
+        def job() -> list[AssetPoint]:
+            # 지수는 여기서 기다리지 않는다: 금액 그래프를 먼저 그리고 지수는 _load_benchmarks로 이어서(Mock_QA BM2)
+            return load_asset_history(self.broker.repo, self.broker.provider, date.today(), self._history_cache)
 
-        def done(result: tuple[list[AssetPoint], list[BenchmarkSeries]]) -> None:
-            points, benchmarks = result
+        def done(points: list[AssetPoint]) -> None:
             self._history_loading = False
             if generation != self._view_generation:
                 self._load_visible_tab()  # 초기화 전 계좌의 결과 → 버리고 새 계좌로 다시
                 return
-            self._show_asset_history(points, benchmarks)  # 받은 결과는 먼저 보여 주고
+            self._show_asset_history(points)  # 받은 결과는 먼저 보여 주고
+            if points:
+                self._load_benchmarks(points[0].day, generation)
             if self._history_reload:          # 그 사이 들어온 요청이 있었으면 한 번 더
                 self._history_reload = False
                 self.load_asset_history()
@@ -1159,8 +1157,39 @@ class MainWindow(QMainWindow):
         self._history_mode = button.property("value")
         self._draw_history()  # 이미 받은 값으로 다시 그린다(조회 없음)
 
+    def _load_benchmarks(self, start: date, generation: int) -> None:
+        """지수 ETF 수익률을 따로 받는다. 받는 중에 또 부르면 건너뛴다(다음 갱신에서 다시)."""
+        if self._benchmarks_loading:
+            return
+        self._benchmarks_loading = True
+        if self._history_mode == "compare":
+            self._draw_history()  # "받는 중" 안내
+
+        def done(benchmarks: list[BenchmarkSeries]) -> None:
+            self._benchmarks_loading = False
+            points = self._history_points
+            # 그사이 계좌를 초기화했거나 기간 시작이 바뀌었으면 이 결과는 버린다
+            if generation != self._view_generation or not points or points[0].day != start:
+                return
+            self._benchmarks = benchmarks
+            if self._history_mode == "compare":
+                self._draw_history()
+
+        def failed(_message: str) -> None:
+            self._benchmarks_loading = False
+            if self._history_mode == "compare":
+                self._draw_history()
+
+        self.reader.run(
+            lambda: load_benchmarks(self.broker.provider, start, date.today(), self._history_cache), done, failed
+        )
+
     def _show_asset_history(self, points: list[AssetPoint], benchmarks: list[BenchmarkSeries] | None = None) -> None:
-        self._history_points, self._benchmarks = points, benchmarks or []
+        """benchmarks를 주면 그것으로, 안 주면(금액을 먼저 그릴 때) 같은 기간의 지수는 그대로 둔다."""
+        if benchmarks is None:
+            same_start = self._history_points and points and self._history_points[0].day == points[0].day
+            benchmarks = self._benchmarks if same_start else []
+        self._history_points, self._benchmarks = points, benchmarks
         self._draw_history()
 
     def _clear_history_chart(self) -> None:
@@ -1239,7 +1268,8 @@ class MainWindow(QMainWindow):
         if benchmarks:
             note = "  (지수는 ETF 가격 기준, S&P500은 원화 환산)"
         else:
-            note = "  · 시장 지수를 받지 못했어요. 잠시 후 다시 시도해요."
+            note = ("  · 시장 지수를 받는 중…" if self._benchmarks_loading
+                    else "  · 시장 지수를 받지 못했어요. 잠시 후 다시 시도해요.")
         self.history_label.setText(f"{points[0].day:%Y-%m-%d}부터  |  " + "  ·  ".join(parts) + note)
         self.history_label.setStyleSheet("")
 
