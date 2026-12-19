@@ -976,3 +976,47 @@ def test_note_dialog_is_plain_text_and_limited(window, app, monkeypatch):
     assert "Evil" in seen["title"] and not any("Evil" in t for t in seen["labels"])
     assert seen["formats"] and all(f == mw.Qt.PlainText for f in seen["formats"])
     assert seen["max"] and all(m == 200 for m in seen["max"])
+
+
+def test_history_amount_draws_before_benchmarks_arrive(window, app):
+    """Mock_QA BM2: 금액 그래프는 지수를 기다리지 않고 먼저 그리고, 지수는 따로 받아 비교 보기에 채운다."""
+    from decimal import Decimal
+
+    import mock_trading.ui.main_window as mw
+    from mock_trading.history import BenchmarkSeries
+
+    held = []
+    window.reader.run = lambda fn, done=None, failed=None: held.append((fn, done, failed))
+    points = _history_points()
+    original = mw.load_asset_history
+    mw.load_asset_history = lambda *a, **k: points
+    try:
+        window.load_asset_history()
+        fn, done, _ = held.pop()
+        done(fn())  # 계좌 자산 추이 도착
+    finally:
+        mw.load_asset_history = original
+    assert [s.name() for s in window.history_chart.series()] == ["기초 자금", "총자산"]  # 지수 없이 바로 그림
+    assert len(held) == 1 and window._benchmarks_loading  # 지수는 이어서 따로
+    next(b for b in window.history_mode_group.buttons() if b.property("value") == "compare").click()
+    assert "시장 지수를 받는 중" in window.history_label.text()
+    _, bench_done, _ = held.pop()
+    bench_done([BenchmarkSeries("069500.KS", "코스피200", [(p.day, Decimal(1)) for p in points])])
+    assert [s.name() for s in window.history_chart.series()] == ["0%", "내 계좌", "코스피200"]
+
+
+def test_late_benchmarks_for_an_old_period_are_dropped(window, app):
+    """지수가 오는 사이 계좌를 초기화했거나 기간 시작이 바뀌었으면 그 지수는 버린다."""
+    from decimal import Decimal
+
+    from mock_trading.history import BenchmarkSeries
+
+    held = []
+    window.reader.run = lambda fn, done=None, failed=None: held.append((fn, done, failed))
+    points = _history_points()
+    window._show_asset_history(points, [])
+    window._load_benchmarks(points[0].day, window._view_generation)
+    window._view_generation += 1  # 그사이 계좌 초기화
+    _, done, _ = held.pop()
+    done([BenchmarkSeries("069500.KS", "코스피200", [(p.day, Decimal(1)) for p in points])])
+    assert window._benchmarks == [] and not window._benchmarks_loading
