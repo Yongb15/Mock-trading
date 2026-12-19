@@ -3,7 +3,7 @@ from __future__ import annotations
 import html
 from pathlib import Path
 from datetime import date
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal
 
 from PySide6.QtCharts import QChart, QChartView, QDateTimeAxis, QLineSeries, QValueAxis
@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QComboBox,
+    QDialog,
     QCompleter,
     QFileDialog,
     QDoubleSpinBox,
@@ -37,6 +38,7 @@ from PySide6.QtWidgets import (
 
 from ..broker import PRICE_SLIPPAGE_LIMIT, AccountSummary, Broker, OrderEvent
 from ..domain import (
+    MAX_NOTE_LENGTH,
     MAX_ORDER_QUANTITY,
     Currency,
     LimitOrder,
@@ -86,6 +88,7 @@ class _PortfolioView:
     summary: AccountSummary
     positions: list[Position]
     trades: list[Trade]
+    notes: dict[int, str] = field(default_factory=dict)  # 거래 번호 → 매매 메모
 
 
 def _plain_label(text: str) -> QLabel:
@@ -263,6 +266,7 @@ class MainWindow(QMainWindow):
         self._history_mode = "amount"  # 자산 추이: 금액 / 시장과 비교(수익률)
         self._history_points: list[AssetPoint] = []
         self._benchmarks: list[BenchmarkSeries] = []
+        self._benchmarks_loading = False  # 지수 ETF 수익률을 받는 중(금액 그래프는 먼저 그린다)
         self._chart_loading = False  # 기간 버튼으로 차트를 받는 중
         self._chart_reload = False   # 받는 중에 기간이 또 바뀜 → 끝나면 한 번 더
         self._rank_by = RankBy.GAINERS
@@ -372,6 +376,38 @@ class MainWindow(QMainWindow):
         holder.setLayout(buttons)
         grid.addWidget(holder, 0, 4, 2, 1)
         return box
+
+    def _ask_note(self, name: str, current: str) -> tuple[str, bool]:
+        """메모 입력 창. 외부에서 온 종목명은 창 제목(평문)에만 넣고, 안내 라벨도 평문으로 고정한다
+        (QInputDialog 라벨은 기본이 AutoText라 HTML처럼 보이면 서식으로 그린다). 입력은 200자까지."""
+        dialog = QInputDialog(self)
+        dialog.setWindowTitle(f"매매 메모 — {name}")
+        dialog.setLabelText(f"메모 ({MAX_NOTE_LENGTH}자까지, 비우면 지워요)")
+        dialog.setTextValue(current)
+        for label in dialog.findChildren(QLabel):
+            label.setTextFormat(Qt.PlainText)
+        for line in dialog.findChildren(QLineEdit):
+            line.setMaxLength(MAX_NOTE_LENGTH)  # 붙여 넣은 긴 글이 조용히 잘려 저장되지 않게(Mock_QA TN2)
+        accepted = dialog.exec() == QDialog.Accepted
+        return dialog.textValue(), accepted
+
+    def _edit_note(self, row: int) -> None:
+        """거래 내역에서 메모를 남기거나 고친다(비우면 지움). 장부의 거래 기록 자체는 바뀌지 않는다."""
+        first = self.trades_table.item(row, 0)
+        if first is None or first.data(Qt.UserRole) is None:
+            return
+        trade_id = int(first.data(Qt.UserRole))
+        name = self.trades_table.item(row, 2).text()
+        current = self.trades_table.item(row, 8).text() if self.trades_table.item(row, 8) else ""
+        text, ok = self._ask_note(name, current)
+        if not ok:
+            return
+
+        def done(saved: str) -> None:
+            self.status.setText("메모를 저장했어요" if saved else "메모를 지웠어요")
+            self.load_portfolio()
+
+        self.worker.run(lambda: self.broker.repo.set_note(trade_id, text), done, self._show_error)
 
     def _build_stats(self) -> QWidget:
         """매매 통계: 매도 한 건 한 건의 실현 손익(장부와 같은 이동평균 규칙)으로 연습 결과를 돌아본다."""
@@ -527,8 +563,14 @@ class MainWindow(QMainWindow):
         self.sell_button = QPushButton("매도")
         self.sell_button.setStyleSheet(_order_button_style(fmt.DOWN_COLOR))
         self.sell_button.clicked.connect(lambda: self.place_order(Side.SELL))
-        form.addWidget(self.buy_button, 4, 0, 1, 2)
-        form.addWidget(self.sell_button, 4, 2)
+        self.note_input = QLineEdit()
+        self.note_input.setMaxLength(MAX_NOTE_LENGTH)
+        self.note_input.setPlaceholderText("메모 (선택) — 이 거래를 하는 이유")
+        self.note_input.setAccessibleName("매매 메모")
+        form.addWidget(QLabel("메모"), 4, 0)
+        form.addWidget(self.note_input, 4, 1, 1, 2)
+        form.addWidget(self.buy_button, 5, 0, 1, 2)
+        form.addWidget(self.sell_button, 5, 2)
         layout.addWidget(order)
         layout.addStretch(1)
 
@@ -699,7 +741,11 @@ class MainWindow(QMainWindow):
         self.holdings_table = self._table(["종목", "코드", "수량", "평균 단가", "현재가", "평가 금액", "평가 손익", "수익률"])
         # 더블클릭과 Enter 모두로 연다
         self.holdings_table.itemActivated.connect(lambda item: self._open_holding(item.row(), item.column()))
-        self.trades_table = self._table(["시간", "구분", "종목", "수량", "체결가", "환율", "체결 금액", "수수료"], fit=(0, 2))
+        self.trades_table = self._table(
+            ["시간", "구분", "종목", "수량", "체결가", "환율", "체결 금액", "수수료", "메모"],
+            fit=(0, 1, 2, 3, 4, 5, 6, 7),  # 금액이 잘리지 않게 메모 빼고 모두 내용 폭, 메모가 남는 폭을 쓴다
+        )
+        self.trades_table.itemActivated.connect(lambda item: self._edit_note(item.row()))  # 더블클릭·Enter
         self.watch_table = self._table(["종목", "코드", "현재가", "전일 대비"])
         self.watch_table.itemActivated.connect(lambda item: self._open_watch(item.row(), item.column()))
         QShortcut(QKeySequence.Delete, self.watch_table, self._remove_selected_watch, context=Qt.WidgetShortcut)
@@ -898,7 +944,8 @@ class MainWindow(QMainWindow):
 
         def job() -> _PortfolioView:
             positions = self.broker.positions()
-            return _PortfolioView(self.broker.summary(positions), positions, self.broker.repo.trades())
+            repo = self.broker.repo
+            return _PortfolioView(self.broker.summary(positions), positions, repo.trades(), repo.notes())
 
         def done(view: _PortfolioView) -> None:
             self._portfolio_loading = False
@@ -985,7 +1032,7 @@ class MainWindow(QMainWindow):
 
         def job() -> int:
             try:
-                return write_trades_csv(self.broker.repo.trades(), path)
+                return write_trades_csv(self.broker.repo.trades(), path, self.broker.repo.notes())
             except OSError:
                 raise TradingError("파일을 저장할 수 없습니다. 같은 파일이 엑셀 등에서 열려 있지 않은지, 저장 위치를 확인하세요.") from None
 
@@ -1083,21 +1130,18 @@ class MainWindow(QMainWindow):
 
         generation = self._view_generation
 
-        def job() -> tuple[list[AssetPoint], list[BenchmarkSeries]]:
-            today = date.today()
-            points = load_asset_history(self.broker.repo, self.broker.provider, today, self._history_cache)
-            benchmarks = (
-                load_benchmarks(self.broker.provider, points[0].day, today, self._history_cache) if points else []
-            )
-            return points, benchmarks
+        def job() -> list[AssetPoint]:
+            # 지수는 여기서 기다리지 않는다: 금액 그래프를 먼저 그리고 지수는 _load_benchmarks로 이어서(Mock_QA BM2)
+            return load_asset_history(self.broker.repo, self.broker.provider, date.today(), self._history_cache)
 
-        def done(result: tuple[list[AssetPoint], list[BenchmarkSeries]]) -> None:
-            points, benchmarks = result
+        def done(points: list[AssetPoint]) -> None:
             self._history_loading = False
             if generation != self._view_generation:
                 self._load_visible_tab()  # 초기화 전 계좌의 결과 → 버리고 새 계좌로 다시
                 return
-            self._show_asset_history(points, benchmarks)  # 받은 결과는 먼저 보여 주고
+            self._show_asset_history(points)  # 받은 결과는 먼저 보여 주고
+            if points:
+                self._load_benchmarks(points[0].day, generation)
             if self._history_reload:          # 그 사이 들어온 요청이 있었으면 한 번 더
                 self._history_reload = False
                 self.load_asset_history()
@@ -1113,8 +1157,39 @@ class MainWindow(QMainWindow):
         self._history_mode = button.property("value")
         self._draw_history()  # 이미 받은 값으로 다시 그린다(조회 없음)
 
+    def _load_benchmarks(self, start: date, generation: int) -> None:
+        """지수 ETF 수익률을 따로 받는다. 받는 중에 또 부르면 건너뛴다(다음 갱신에서 다시)."""
+        if self._benchmarks_loading:
+            return
+        self._benchmarks_loading = True
+        if self._history_mode == "compare":
+            self._draw_history()  # "받는 중" 안내
+
+        def done(benchmarks: list[BenchmarkSeries]) -> None:
+            self._benchmarks_loading = False
+            points = self._history_points
+            # 그사이 계좌를 초기화했거나 기간 시작이 바뀌었으면 이 결과는 버린다
+            if generation != self._view_generation or not points or points[0].day != start:
+                return
+            self._benchmarks = benchmarks
+            if self._history_mode == "compare":
+                self._draw_history()
+
+        def failed(_message: str) -> None:
+            self._benchmarks_loading = False
+            if self._history_mode == "compare":
+                self._draw_history()
+
+        self.reader.run(
+            lambda: load_benchmarks(self.broker.provider, start, date.today(), self._history_cache), done, failed
+        )
+
     def _show_asset_history(self, points: list[AssetPoint], benchmarks: list[BenchmarkSeries] | None = None) -> None:
-        self._history_points, self._benchmarks = points, benchmarks or []
+        """benchmarks를 주면 그것으로, 안 주면(금액을 먼저 그릴 때) 같은 기간의 지수는 그대로 둔다."""
+        if benchmarks is None:
+            same_start = self._history_points and points and self._history_points[0].day == points[0].day
+            benchmarks = self._benchmarks if same_start else []
+        self._history_points, self._benchmarks = points, benchmarks
         self._draw_history()
 
     def _clear_history_chart(self) -> None:
@@ -1193,7 +1268,8 @@ class MainWindow(QMainWindow):
         if benchmarks:
             note = "  (지수는 ETF 가격 기준, S&P500은 원화 환산)"
         else:
-            note = "  · 시장 지수를 받지 못했어요. 잠시 후 다시 시도해요."
+            note = ("  · 시장 지수를 받는 중…" if self._benchmarks_loading
+                    else "  · 시장 지수를 받지 못했어요. 잠시 후 다시 시도해요.")
         self.history_label.setText(f"{points[0].day:%Y-%m-%d}부터  |  " + "  ·  ".join(parts) + note)
         self.history_label.setStyleSheet("")
 
@@ -1368,6 +1444,11 @@ class MainWindow(QMainWindow):
 
     def _on_order_type_changed(self) -> None:
         self.limit_price.setEnabled(self._is_limit())
+        # 지정가는 나중에 체결되므로 메모는 체결 뒤 거래 내역에서 남긴다
+        self.note_input.setEnabled(not self._is_limit())
+        self.note_input.setPlaceholderText(
+            "지정가는 체결 뒤 거래 내역에서 메모를 남겨요" if self._is_limit() else "메모 (선택) — 이 거래를 하는 이유"
+        )
         self._update_estimate()
         self._set_order_enabled(True)
 
@@ -1557,14 +1638,32 @@ class MainWindow(QMainWindow):
         self._set_order_enabled(False)
         action = self.broker.buy if side is Side.BUY else self.broker.sell
         expected_price, expected_fx = quote.price, self.current.fx_rate
+        note = self.note_input.text()
 
-        def done(trade: Trade) -> None:
+        def job() -> tuple[Trade, str]:
+            trade = action(quote.symbol, quantity, expected_price=expected_price, expected_fx=expected_fx)
+            note_error = ""
+            if note.strip():
+                try:  # 체결은 이미 끝났다 → 메모 저장이 실패해도 주문 실패로 알리지 않는다
+                    self.broker.repo.set_note(trade.id, note)
+                except Exception as error:
+                    note_error = str(error) if isinstance(error, TradingError) else type(error).__name__
+            return trade, note_error
+
+        def done(result: tuple[Trade, str]) -> None:
+            trade, note_error = result
             self._order_pending = False
+            self.note_input.clear()
             self.status.setText(
                 f"{verb} 체결: {trade.name} {trade.quantity:,}주 @ {fmt.price(trade.price, trade.currency)}"
                 f" (수수료 {fmt.won(trade.fee_krw)})"
             )
             self.refresh_all()
+            if note_error:
+                # 상태줄은 곧 시세 갱신으로 덮이므로 따로 알린다. 주문 실패로 읽히지 않게 체결됐다고 먼저 말한다.
+                _warn(self, "메모 저장 실패",
+                      f"{verb}는 체결됐어요. 메모만 저장하지 못했어요({note_error}).\n"
+                      "거래 내역에서 그 거래를 더블클릭해 다시 남길 수 있어요.")
 
         def failed(message: str) -> None:
             self._order_pending = False
@@ -1572,9 +1671,7 @@ class MainWindow(QMainWindow):
             _warn(self, f"{verb} 실패", message)
             self.refresh_all()
 
-        self.worker.run(
-            lambda: action(quote.symbol, quantity, expected_price=expected_price, expected_fx=expected_fx), done, failed
-        )
+        self.worker.run(job, done, failed)
 
     def _estimate(self, side: Side) -> tuple[Decimal, Decimal]:
         """화면과 확인창에 보여줄 원화 금액과 수수료. 실제 체결과 같은 규칙(broker.fees)으로 계산한다."""
@@ -1720,7 +1817,11 @@ class MainWindow(QMainWindow):
                 _item("-" if trade.fx_rate == Decimal(1) else f"{trade.fx_rate:,.2f}", align_right=True),
                 _item(fmt.won(trade.amount_krw), align_right=True),
                 _item(fmt.won(trade.fee_krw), align_right=True),
+                _item(view.notes.get(trade.id, "")),
             ]
+            values[0].setData(Qt.UserRole, trade.id)  # 메모를 고칠 때 어느 거래인지
+            if note := view.notes.get(trade.id, ""):  # 남는 폭에서 줄어 보이므로 전체는 툴팁(HTML로 해석되지 않게)
+                values[8].setToolTip(f"<p style='white-space:pre-wrap'>{html.escape(note)}</p>")
             for column, item in enumerate(values):
                 self.trades_table.setItem(row, column, item)
         self._fit_columns(self.trades_table)
